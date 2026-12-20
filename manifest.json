@@ -1,0 +1,25 @@
+{
+  "name": "ExplainByAashu Studio",
+  "short_name": "Aashu Studio",
+  "description": "Generate Hindi explainer videos in the cloud with GitHub Actions.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0a0b0e",
+  "theme_color": "#0a0b0e",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230a0b0e'/%3E%3Crect x='24' y='24' width='464' height='464' rx='96' fill='none' stroke='%236f9bff' stroke-opacity='.5' stroke-width='8'/%3E%3Cpath d='M200 150l190 106-190 106z' fill='%236f9bff'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%230a0b0e'/%3E%3Cpath d='M205 165l165 91-165 91z' fill='%236f9bff'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
