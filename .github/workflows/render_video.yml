@@ -1,5 +1,4 @@
-
-      name: Render Video
+name: Render Video
 run-name: "Video: ${{ inputs.topic }}"
 
 on:
