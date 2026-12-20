@@ -370,6 +370,78 @@ def load_font(bold: bool, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(find_font(bold), size, layout_engine=engine)
 
 
+LATIN_CANDIDATES = {
+    False: ["/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf"],
+    True: ["/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+           "/usr/share/fonts/opentype/noto/NotoSans-Bold.ttf"],
+}
+DEVA_RE = re.compile(r"[\u0900-\u097F\u200c\u200d]")
+
+
+@lru_cache(maxsize=None)
+def find_latin_font(bold: bool) -> str:
+    """Noto Sans (Latin) has the English letters that Noto Sans Devanagari lacks."""
+    for cand in LATIN_CANDIDATES[bold]:
+        if os.path.exists(cand):
+            return cand
+    try:
+        out = run(["fc-match", "-f", "%{file}", f"Noto Sans:style={'Bold' if bold else 'Regular'}"],
+                  check=False).stdout.strip()
+        if out and os.path.exists(out):
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    return DEJAVU[bold] if os.path.exists(DEJAVU[bold]) else DEJAVU[False]
+
+
+@lru_cache(maxsize=None)
+def load_latin_font(bold: bool, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(find_latin_font(bold), size)
+
+
+class MixedFont:
+    """Draws Hindi with the Devanagari font and English/digits with a Latin font,
+    so neither shows up as empty boxes."""
+
+    def __init__(self, bold: bool, size: int):
+        self.size = size
+        self.deva = load_font(bold, size)
+        self.latin = load_latin_font(bold, size)
+
+    @staticmethod
+    def runs(text: str):
+        out, cur, buf = [], None, ""
+        for ch in text:
+            if DEVA_RE.match(ch):
+                kind = "d"
+            elif ch.isspace() or (not ch.isalnum() and ord(ch) < 0x2000):
+                kind = cur or "l"                      # spaces/punctuation follow the previous run
+            else:
+                kind = "l"
+            if kind != cur and buf:
+                out.append((cur, buf))
+                buf = ""
+            cur = kind
+            buf += ch
+        if buf:
+            out.append((cur, buf))
+        return out
+
+    def _font(self, kind: str):
+        return self.deva if kind == "d" else self.latin
+
+    def getlength(self, text: str) -> float:
+        return sum(self._font(k).getlength(t) for k, t in self.runs(text))
+
+    def draw(self, draw: ImageDraw.ImageDraw, x: float, y: float, text: str, fill) -> None:
+        baseline = y + self.deva.getmetrics()[0]
+        for kind, chunk in self.runs(text):
+            font = self._font(kind)
+            draw.text((x, baseline), chunk, font=font, fill=fill, anchor="ls")
+            x += font.getlength(chunk)
+
+
 def wrap_text(text: str, font, max_w: int) -> list:
     words, lines, cur = text.split(), [], ""
     for word in words:
@@ -387,7 +459,7 @@ def wrap_text(text: str, font, max_w: int) -> list:
 def fit_text(text, bold, start, minimum, max_w, max_lines):
     size = start
     while True:
-        font = load_font(bold, size)
+        font = MixedFont(bold, size)
         lines = wrap_text(text, font, max_w)
         if len(lines) <= max_lines or size <= minimum:
             return font, lines
@@ -460,20 +532,20 @@ def make_card(path: Path, scene: dict, W: int, H: int, vertical: bool, alpha: in
 
     for line in t_lines_:
         x = (W - t_font.getlength(line)) / 2
-        draw.text((x, y), line, font=t_font, fill=(255, 255, 255, 255))
+        t_font.draw(draw, x, y, line, (255, 255, 255, 255))
         y += t_lh
     y += gap
     draw.rounded_rectangle(((W - 120) // 2, y, (W + 120) // 2, y + 4), 2, fill=(110, 155, 255, 255))
     y += 4 + gap
     for line in b_lines_:
         x = (W - b_font.getlength(line)) / 2
-        draw.text((x, y), line, font=b_font, fill=(206, 214, 232, 255))
+        b_font.draw(draw, x, y, line, (206, 214, 232, 255))
         y += b_lh
 
-    w_font = load_font(False, 32 if compact else 34)
+    w_font = MixedFont(False, 32 if compact else 34)
     wm_w = w_font.getlength(HANDLE)
-    draw.text(((W - wm_w) / 2, rect[3] - (62 if compact else 78)), HANDLE, font=w_font,
-              fill=(150, 175, 235, 230))
+    w_font.draw(draw, (W - wm_w) / 2, rect[3] - (62 if compact else 78), HANDLE,
+                (150, 175, 235, 230))
     layer.save(path)
 
 
@@ -557,9 +629,33 @@ def call_space(cfg: dict, mapping: dict, exts, hf_token: str):
 # --------------------------------------------------------------------------
 # 3b-2. AI images (one per scene)
 # --------------------------------------------------------------------------
+def _fetch_gemini_image(provider: dict, prompt: str, timeout: float, key: str):
+    """Gemini image model through the same free API key used for scripts."""
+    if not key:
+        return None
+    model = provider.get("model", "gemini-2.5-flash-image")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]}}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.load(resp)
+    for part in data["candidates"][0]["content"]["parts"]:
+        blob = part.get("inlineData") or part.get("inline_data")
+        if blob and blob.get("data"):
+            import base64
+            img = Image.open(io.BytesIO(base64.b64decode(blob["data"])))
+            img.load()
+            return img.convert("RGB")
+    raise RuntimeError("Gemini returned no image")
+
+
 def _fetch_image(provider: dict, prompt: str, w: int, h: int, seed: int,
-                 timeout: float, hf_token: str):
+                 timeout: float, hf_token: str, gemini_key: str = ""):
     kind = provider.get("type", "get")
+    if kind == "gemini":
+        return _fetch_gemini_image(provider, prompt, timeout, gemini_key)
     url = (provider["url"].replace("{prompt}", urllib.parse.quote(prompt))
            .replace("{width}", str(w)).replace("{height}", str(h)).replace("{seed}", str(seed)))
     headers = {"User-Agent": "Mozilla/5.0 ExplainByAashuStudio"}
@@ -580,7 +676,8 @@ def _fetch_image(provider: dict, prompt: str, w: int, h: int, seed: int,
     return img.convert("RGB")
 
 
-def generate_image(prompt: str, seed: int, vertical: bool, cfg: dict, hf_token: str):
+def generate_image(prompt: str, seed: int, vertical: bool, cfg: dict, hf_token: str,
+                   gemini_key: str = ""):
     """Try each provider (free, no key first). Returns a PIL image or None."""
     w, h = cfg.get("gen_size_vertical" if vertical else "gen_size_horizontal",
                    [768, 1344] if vertical else [1344, 768])
@@ -591,7 +688,8 @@ def generate_image(prompt: str, seed: int, vertical: bool, cfg: dict, hf_token: 
         for provider in providers:
             try:
                 img = run_with_timeout(
-                    lambda pr=provider: _fetch_image(pr, full_prompt, w, h, seed, timeout, hf_token),
+                    lambda pr=provider: _fetch_image(pr, full_prompt, w, h, seed, timeout, hf_token,
+                                                     gemini_key),
                     timeout + 15)
                 if img is not None:
                     log(f"AI image ok via {provider.get('name', 'provider')}")
@@ -896,7 +994,7 @@ def main() -> int:
         if not broll and ai_on and img_fail_streak < img_limit:
             log("generating AI image for this scene ...")
             ai_img = generate_image(sc.get("image_prompt") or sc["broll_prompt"],
-                                    13 + i * 7, vertical, img_cfg, hf_token)
+                                    13 + i * 7, vertical, img_cfg, hf_token, gemini_key)
             if ai_img is not None:
                 img_fail_streak = 0
                 ai_count += 1
