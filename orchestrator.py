@@ -3,9 +3,9 @@
 ExplainByAashu Studio - cloud video orchestrator.
 
 Runs inside GitHub Actions (ubuntu-latest). Pipeline:
-  1. plan.json      script + storyboard (HF LLM if HF_TOKEN exists, else Hindi template)
+  1. plan.json      script + storyboard (Gemini -> optional HF LLM -> Hindi template)
   2. voiceover      edge-tts (hi-IN-MadhurNeural), exact length measured with ffprobe
-  3. visuals        Pillow glass slides + optional Hugging Face B-roll, FFmpeg animation
+  3. visuals        AI images (Pollinations/FLUX) + optional HF B-roll + Pillow glass slides
   4. captions.srt   timed from the real audio duration of every scene
   5. final render   fades, optional BGM at -20 dB, loudnorm, H.264/AAC MP4
   6. seo.json       title, description, 10 hashtags (+ release_body.md for the web app)
@@ -24,7 +24,6 @@ import re
 import shutil
 import subprocess
 import sys
-import textwrap
 import threading
 import time
 import urllib.error
@@ -51,6 +50,13 @@ def str2bool(value) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def clean_topic(topic: str) -> str:
+    t = " ".join(str(topic).split())
+    t = re.sub(r"^(describe|explain|tell me)\s+(about|of)?\s*", "", t, flags=re.I)
+    t = re.sub(r"\btransitor\b", "transistor", t, flags=re.I)
+    return t.strip() or " ".join(str(topic).split())
 
 
 # --------------------------------------------------------------------------
@@ -228,7 +234,8 @@ def gemini_plan(topic: str, points: int, cfg: dict, key: str):
         "generationConfig": {"temperature": 0.8, "maxOutputTokens": 8192,
                              "responseMimeType": "application/json"},
     }
-    for model in cfg.get("models", ["gemini-2.5-flash", "gemini-2.0-flash"]):
+    models = cfg.get("models") or ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
+    for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         req = urllib.request.Request(
             url, data=json.dumps(body).encode("utf-8"),
@@ -239,10 +246,18 @@ def gemini_plan(topic: str, points: int, cfg: dict, key: str):
             text = "".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"])
             plan = parse_plan(text, points)
             if plan:
+                log(f"Gemini script ok via {model}")
                 return plan
             log(f"Gemini {model}: reply was not a valid script")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="ignore")[:220]
+            except Exception:  # noqa: BLE001
+                pass
+            log(f"Gemini {model} failed: HTTP {exc.code} {exc.reason} | {detail}")
         except Exception as exc:  # noqa: BLE001
-            log(f"Gemini {model} failed: {str(exc)[:160]}")
+            log(f"Gemini {model} failed: {str(exc)[:220]}")
     return None
 
 
@@ -285,7 +300,7 @@ def build_plan(topic: str, fmt: str, points: int, tools: dict, hf_token: str,
             log(f"LLM planning failed ({exc})")
     if plan is None:
         log("no AI script available: using the built-in Hindi template "
-            "(add GEMINI_API_KEY for much better scripts)")
+            "(check GEMINI_API_KEY / models in tools.json)")
         plan = template_plan(topic, points)
     plan["title"] = plan.get("title") or f"{short(topic, 60)} | {CHANNEL}"
     plan["summary"] = plan.get("summary") or f"{short(topic, 80)} को आसान हिंदी में समझें।"
@@ -416,7 +431,7 @@ class MixedFont:
             if DEVA_RE.match(ch):
                 kind = "d"
             elif ch.isspace() or (not ch.isalnum() and ord(ch) < 0x2000):
-                kind = cur or "l"                      # spaces/punctuation follow the previous run
+                kind = cur or "l"
             else:
                 kind = "l"
             if kind != cur and buf:
@@ -484,18 +499,12 @@ def make_background(path: Path, W: int, H: int, idx: int) -> None:
     glow_mask = glow_mask.filter(ImageFilter.GaussianBlur(r * 0.55))
     base = Image.composite(Image.new("RGB", (sw, sh), (46, 78, 150)), base, glow_mask)
     big = base.resize((bw, bh), Image.BICUBIC)
-    # fine noise avoids banding in dark gradients after H.264 compression
     noise = Image.effect_noise((bw, bh), 10).convert("RGB")
     Image.blend(big, noise, 0.015).save(path)
 
 
 def make_card(path: Path, scene: dict, W: int, H: int, vertical: bool, alpha: int,
               compact: bool = False) -> None:
-    """Transparent PNG with a glassmorphic card, text and watermark.
-
-    compact=False: big centred card (used on plain gradient backgrounds).
-    compact=True : smaller lower panel so the AI image / B-roll stays visible.
-    """
     if compact:
         if vertical:
             rect = (60, int(H * 0.44), W - 60, int(H * 0.695))
@@ -527,7 +536,7 @@ def make_card(path: Path, scene: dict, W: int, H: int, vertical: bool, alpha: in
     b_font, b_lines_ = fit_text(scene["on_screen_text"], False, b_start, b_min, max_w, b_lines)
     t_lh, b_lh = int(t_font.size * 1.5), int(b_font.size * 1.5)
     block_h = len(t_lines_) * t_lh + gap + 4 + gap + len(b_lines_) * b_lh
-    area_top, area_bottom = rect[1], rect[3] - reserve       # keep room for the watermark
+    area_top, area_bottom = rect[1], rect[3] - reserve
     y = area_top + max(18, (area_bottom - area_top - block_h) // 2)
 
     for line in t_lines_:
@@ -550,13 +559,12 @@ def make_card(path: Path, scene: dict, W: int, H: int, vertical: bool, alpha: in
 
 
 def make_background_from_image(img: Image.Image, path: Path, W: int, H: int) -> None:
-    """Cover-crop an AI image to 1.25x frame size (room for zoom/pan), darken for legibility."""
     bw, bh = int(W * 1.25) // 2 * 2, int(H * 1.25) // 2 * 2
     fitted = ImageOps.fit(img.convert("RGB"), (bw, bh), Image.LANCZOS)
     fitted = ImageEnhance.Brightness(fitted).enhance(0.82)
     fitted = ImageEnhance.Color(fitted).enhance(1.05)
     shade = Image.linear_gradient("L").resize((bw, bh)).point(lambda v: int(v * 0.62))
-    fitted.paste((0, 0, 0), (0, 0, bw, bh), shade)          # darker towards the bottom
+    fitted.paste((0, 0, 0), (0, 0, bw, bh), shade)
     fitted.save(path)
 
 
@@ -579,7 +587,6 @@ def fill_placeholders(value, mapping: dict):
 
 
 def find_media(result, exts):
-    """Find a local media path inside whatever a Gradio endpoint returned."""
     if isinstance(result, (str, Path)):
         s = str(result)
         return s if s.lower().endswith(exts) and os.path.exists(s) else None
@@ -597,7 +604,6 @@ def find_media(result, exts):
 
 
 def call_space(cfg: dict, mapping: dict, exts, hf_token: str):
-    """Call a Gradio Space with timeout + retries. Returns a local file path or None."""
     from gradio_client import Client
 
     space = cfg["space"]
@@ -608,7 +614,7 @@ def call_space(cfg: dict, mapping: dict, exts, hf_token: str):
     def attempt():
         try:
             client = Client(space, token=hf_token) if hf_token else Client(space)
-        except TypeError:                              # older gradio_client
+        except TypeError:
             client = Client(space, hf_token=hf_token) if hf_token else Client(space)
         return client.predict(*args, api_name=cfg.get("api_name"), **params)
 
@@ -630,7 +636,6 @@ def call_space(cfg: dict, mapping: dict, exts, hf_token: str):
 # 3b-2. AI images (one per scene)
 # --------------------------------------------------------------------------
 def _fetch_gemini_image(provider: dict, prompt: str, timeout: float, key: str):
-    """Gemini image model through the same free API key used for scripts."""
     if not key:
         return None
     model = provider.get("model", "gemini-2.5-flash-image")
@@ -678,7 +683,6 @@ def _fetch_image(provider: dict, prompt: str, w: int, h: int, seed: int,
 
 def generate_image(prompt: str, seed: int, vertical: bool, cfg: dict, hf_token: str,
                    gemini_key: str = ""):
-    """Try each provider (free, no key first). Returns a PIL image or None."""
     w, h = cfg.get("gen_size_vertical" if vertical else "gen_size_horizontal",
                    [768, 1344] if vertical else [1344, 768])
     full_prompt = f"{prompt}. {cfg.get('style_suffix', '')}".strip()
@@ -705,7 +709,6 @@ def generate_image(prompt: str, seed: int, vertical: bool, cfg: dict, hf_token: 
 # 3c. Scene video
 # --------------------------------------------------------------------------
 def ff_scene(idx, dur, audio, bg_png, card_png, broll, W, H, out, mode):
-    """Render one scene. mode: 'normal' (motion / B-roll) or 'static' (bare minimum)."""
     n = max(int(round(dur * FPS)), 2)
     fade_out_at = max(dur - FADE, 0)
     cmd = ["ffmpeg", "-y"]
@@ -720,15 +723,14 @@ def ff_scene(idx, dur, audio, bg_png, card_png, broll, W, H, out, mode):
         cmd += ["-i", bg_png]
         cy = "y='ih/2-(ih/zoom/2)'"
         motions = [
-            f"z='min(zoom+0.0007,1.2)':x='iw/2-(iw/zoom/2)':{cy}",            # push in
-            f"z='if(eq(on,1),1.2,max(zoom-0.0007,1.0))':x='iw/2-(iw/zoom/2)':{cy}",  # pull out
-            f"z=1.18:x='(iw-iw/zoom)*on/{n}':{cy}",                           # pan right
-            f"z=1.18:x='(iw-iw/zoom)*(1-on/{n})':{cy}",                       # pan left
+            f"z='min(zoom+0.0007,1.2)':x='iw/2-(iw/zoom/2)':{cy}",
+            f"z='if(eq(on,1),1.2,max(zoom-0.0007,1.0))':x='iw/2-(iw/zoom/2)':{cy}",
+            f"z=1.18:x='(iw-iw/zoom)*on/{n}':{cy}",
+            f"z=1.18:x='(iw-iw/zoom)*(1-on/{n})':{cy}",
         ]
         bg_chain = f"[0:v]zoompan={motions[idx % 4]}:d={n}:s={W}x{H}:fps={FPS},setsar=1[bg]"
     cmd += ["-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", card_png,
             "-i", audio]
-    # card fades in while sliding up ~40px (ease-out) for an animated-text feel
     graph = (
         f"{bg_chain};"
         f"[1:v]format=rgba,fade=t=in:st=0.15:d=0.5:alpha=1[cd];"
@@ -797,7 +799,6 @@ def write_srt(path: Path, cues) -> None:
 # 5. Background music + final render
 # --------------------------------------------------------------------------
 def make_ambient_bgm(path: Path, seconds: float) -> None:
-    """Soft Am-chord pad generated with FFmpeg only (no downloads)."""
     d = f"{seconds + 2:.2f}"
     expr = ("0.30*sin(2*PI*110*t)+0.20*sin(2*PI*220*t)+0.15*sin(2*PI*261.63*t)"
             "+0.12*sin(2*PI*329.63*t)")
@@ -825,13 +826,11 @@ def try_hf_bgm(tools, seconds, work: Path, hf_token):
 
 def final_render(concat: Path, out_dir: Path, out_path: Path, W, H, vertical,
                  burn: bool, bgm, total: float) -> None:
-    """Try the requested options first, then progressively simpler ones."""
     combos = []
     for combo in [(burn, bgm is not None), (burn, False), (False, bgm is not None), (False, False)]:
         if combo not in combos:
             combos.append(combo)
 
-    # libass sizes subtitles on a 288-line canvas, so pixel values are scaled by 288/H
     px_size, px_margin_v, px_outline = (54, 300, 4) if vertical else (46, 70, 4)
     k = 288.0 / H
     style = (f"FontName=Noto Sans Devanagari,FontSize={px_size * k:.2f},Bold=1,"
@@ -855,7 +854,7 @@ def final_render(concat: Path, out_dir: Path, out_path: Path, W, H, vertical,
                 "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
                 "-ar", "48000", "-movflags", "+faststart", out_path]
         try:
-            run(cmd, cwd=out_dir)          # cwd lets the subtitles filter use a plain filename
+            run(cmd, cwd=out_dir)
             log(f"final render ok (captions={use_burn}, bgm={use_bgm})")
             return
         except Exception as exc:  # noqa: BLE001
@@ -878,24 +877,21 @@ def build_seo(plan: dict, vertical: bool) -> dict:
     for t in plan.get("hashtags", []):
         add(t)
     for word in re.split(r"\s+", topic):
-        # skip filler words like "hai", "ka", "kaise"; keep acronyms (UPI) and longer words
         if word.isupper() or len(word) > 5:
             add(word)
     generic = [CHANNEL, "Hindi", "Explained", "Education", "Learn", "HindiExplainer",
                "Knowledge", "Shorts" if vertical else "YouTube", "Facts", "Trending"]
     for g in generic:
         add(g)
-    seo = {
+    return {
         "title": short(plan.get("title") or topic, 95),
         "description": (f"{plan.get('summary') or topic}\n"
                         f"ऐसे और वीडियो के लिए {HANDLE} को सब्सक्राइब करें।"),
         "hashtags": tags[:10],
     }
-    return seo
 
 
 def write_release_body(path: Path, seo: dict, topic: str) -> None:
-    """Human-readable notes + a hidden JSON block the web app reads (avoids CORS on assets)."""
     blob = json.dumps(seo, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
     blob = blob.replace("--", "-\\u002d")
     text = (f"**{seo['title']}**\n\n{seo['description']}\n\n{' '.join(seo['hashtags'])}\n\n"
@@ -921,7 +917,7 @@ def parse_args():
 
 def main() -> int:
     args = parse_args()
-    topic = " ".join(args.topic.split())
+    topic = clean_topic(args.topic)
     if not topic:
         log("topic is empty")
         return 2
@@ -957,7 +953,7 @@ def main() -> int:
 
     img_cfg = tools.get("image_gen", {})
     ai_on = bool(args.ai_images and img_cfg.get("enabled", True))
-    img_fail_streak, img_limit = 0, img_cfg.get("max_consecutive_failures", 2)
+    img_fail_streak, img_limit = 0, img_cfg.get("max_consecutive_failures", 4)
     ai_count = 0
 
     scene_files, timings, cursor = [], [], 0.0
@@ -1020,7 +1016,7 @@ def main() -> int:
     total = cursor
     log(f"visuals: {ai_count} AI images, {len(scenes) - ai_count} other scenes")
 
-    # 4. captions (always written; burned in only when requested)
+    # 4. captions
     cues = make_cues(scenes, timings, max_words=6 if vertical else 9)
     write_srt(out_dir / "captions.srt", cues)
 
@@ -1064,4 +1060,4 @@ if __name__ == "__main__":
         log(f"FATAL: {exc}")
         code = 1
     sys.stdout.flush()
-    os._exit(code)      # daemon threads from timed-out Space calls must not block exit
+    os._exit(code)
